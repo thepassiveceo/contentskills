@@ -63,6 +63,7 @@
       "id": "slow_push",
       "name": "slow push",
       "group": "Beat",
+      "src": "clips/slow_push.mp4",
       "portrait": true,
       "description": "A slow, smooth push-in over the effect's whole length (ease in and out). With \"layer\": \"all\" it pushes into the graphics too, e.g. a full-screen grid. Options: to (1.15), focus ([.5, .5])."
     },
@@ -86,6 +87,7 @@
       "id": "exposure",
       "name": "exposure lift",
       "group": "Look",
+      "src": "clips/exposure.mp4",
       "portrait": true,
       "description": "Brightens a stretch that reads too dark after the look: lifts the mid-tones, whites rolled off. Options (\"props\"): lift (0.18; 0.3 = a lot). Use \"where\": \"all\"."
     },
