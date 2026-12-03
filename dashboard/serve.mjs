@@ -55,7 +55,12 @@ const types = {
 const sendJson = (res, code, body) => res.writeHead(code, {'content-type': types['.json'], 'cache-control': 'no-store'}).end(JSON.stringify(body));
 
 /** Only pages served by this server may change files (blocks requests from other sites). */
-const foreign = req => { const origin = req.headers.origin; return Boolean(origin) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin); };
+// The dashboard is also served publicly through its Cloudflare Tunnel (https://contentskills.thepassive.ceo):
+// a page from that origin is ours too. Browsers send Origin on module scripts and @font-face fonts (CORS mode),
+// so without this the public dashboard's scripts and fonts 403 and the page never populates. Anything else is still refused.
+const PUBLIC_HOST = 'contentskills.thepassive.ceo';
+const ourOrigin = origin => /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin) || origin === `https://${PUBLIC_HOST}`;
+const foreign = req => { const origin = req.headers.origin; return Boolean(origin) && !ourOrigin(origin); };
 /** Read a small JSON body, then call `use(data)`; whatever it throws is reported as a 400. */
 function body(req, res, limit, use) {
   let text = '', over = false;
@@ -488,7 +493,7 @@ export function start(port = 4600) {
       // Only this machine's own pages may talk to the server: it can start renders and an agent. A request whose Host is
       // not local (DNS rebinding) or that comes from a page on another site (Origin) is refused.
       const local = value => { try { return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(value).hostname); } catch { return false; } };
-      if (!local('http://' + (req.headers.host ?? '')) || (req.headers.origin && !local(req.headers.origin))) return sendJson(res, 403, {error: 'This server only answers pages opened on this computer.'});
+      if (!local('http://' + (req.headers.host ?? '')) || (req.headers.origin && !ourOrigin(req.headers.origin))) return sendJson(res, 403, {error: 'This server only answers pages opened on this computer.'});
       try { Promise.resolve(handle(req, res)).catch(fail); } catch (error) { fail(error); } };
     const server = createServer(safe).on('error', bad);
     server.listen(port, '127.0.0.1', () => ok({server, port: server.address().port}));
