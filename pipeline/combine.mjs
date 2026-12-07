@@ -19,7 +19,7 @@ import {join} from 'node:path';
 import {themePath} from '../library/_shared/themes.js';
 import {cpus} from 'node:os';
 import {fileURLToPath} from 'node:url';
-import {DEFAULT_THEME, buildTimeline, effectPlan, transitionPlan, pickOf, buildFootageTimeline, zoomAt, panesAt} from './timeline.js';
+import {DEFAULT_THEME, buildTimeline, effectPlan, transitionPlan, pickOf, buildFootageTimeline, zoomAt, windowsAt, voiceRuns} from './timeline.js';
 import {sectionsOf, resolveRange, secs} from './sections.js';
 import {root, problemsOf, readStoryboard, readVoice, readProjectJson, sfxDir} from './check.mjs';
 import {effectsPython, browserBinary} from './tools.mjs';
@@ -27,6 +27,7 @@ import {openDraft} from './browser.mjs';
 import {cacheDir, effectStamps, fileStamp, fingerprint, footageFrameKeys, frameStore, passStamp, prune, readStyle, sha, shotFrameKeys} from './cache.mjs';
 import {requireApproval} from './approve.mjs';
 import {lockProject} from './lock.mjs';
+import {clocked, clockedSync} from './timing.mjs';
 import {readManifest, writeManifest, remember, withRangeFrom} from './segments.mjs';
 
 const run = (command, argv, what) => { if (spawnSync(command, argv, {stdio: 'inherit'}).status !== 0) throw Error(what + ' failed.'); };
@@ -119,14 +120,14 @@ export async function combineFootage(project, storyboard, scale, {only = null, s
   if (storyboard.captions && storyboard.captionPlacement !== 'fixed') {
     // a patch runs beside other patches: the caption map is shared scratch, so it is made under the project's render lock
     const release = patch ? await lockProject(project) : null;
-    try { await mapOccupancy(project, timeline, outDir); } finally { release?.(); }
+    try { await clocked('mapping where graphics sit, for the captions', () => mapOccupancy(project, timeline, outDir)); } finally { release?.(); }
   }      // where captions must not go; part of the frame keys
-  const {keys, under, person} = await footageFrameKeys(project, storyboard, timeline, {scale, frames, words: timeline.words, edl, browser: browserBinary()});
+  const {keys, under, person} = await clocked('working out which frames changed', () => footageFrameKeys(project, storyboard, timeline, {scale, frames, words: timeline.words, edl, browser: browserBinary()}));
   mkdirSync(outDir, {recursive: true});
 
   const round = n => Math.round(n * 1000) / 1000;
   // With "layouts", the clip's windows for every frame (null where it simply fills the frame).
-  const layout = timeline.layouts ? Array.from({length: frames}, (_, i) => { const {panes, backdrop, full, zoom} = panesAt(storyboard, timeline.track, i / fps, timeline.format); return full && zoom.scale <= 1.001 ? null : {backdrop, full, panes: panes.map(p => ({x: round(p.x), y: round(p.y), width: round(p.width), height: round(p.height), rotate: round(p.rotate), radius: round(p.radius), shadow: round(p.shadow), border: round(p.border), k: round(p.k), raw: p.raw, m: p.m.map(v => Math.round(v * 1e5) / 1e5)}))}; }) : null;
+  const layout = timeline.layouts ? Array.from({length: frames}, (_, i) => windowsAt(storyboard, timeline.track, i / fps, timeline.format)) : null;
   const accents = [...new Set(timeline.events.map(e => e.theme).filter(Boolean))].map(themeDir), footage = join(dir, storyboard.footage.file);
   const plan = {themeDir: themeDir(), accentThemeDirs: accents, fps, frames, width: W, height: H, formatWidth: width, footage,
     // a style's grade ("style" in the storyboard, library/_shared/style.js) takes the place of the theme's look
@@ -148,8 +149,8 @@ export async function combineFootage(project, storyboard, scale, {only = null, s
   const planFile = extra => { const file = join(outDir, `.composite-${process.pid}-${extra.n ?? 0}.json`); writeFileSync(file, JSON.stringify({...plan, ...extra})); return file; };
 
   if (only) {            // stills for review (pipeline/frames.mjs): the composited picture of single frames, before transitions
-    const counts = await draw(only), stills = join(outDir, 'frames'), file = planFile({...layersFor(only), only}); mkdirSync(stills, {recursive: true});
-    try { run(effectsPython(), [join(root, 'pipeline/composite.py'), file, stills], 'Compositing'); } finally { rmSync(file, {force: true}); }
+    const counts = await clocked(`drawing the graphics of ${only.length} frame(s)`, () => draw(only)), stills = join(outDir, 'frames'), file = planFile({...layersFor(only), only}); mkdirSync(stills, {recursive: true});
+    try { clockedSync('putting the graphics on the footage', () => run(effectsPython(), [join(root, 'pipeline/composite.py'), file, stills], 'Compositing')); } finally { rmSync(file, {force: true}); }
     return {output: stills, frames: only, ...counts};
   }
 
@@ -370,12 +371,13 @@ export async function combine(project, {all = false, partial = false, scale = .5
       picture = blended;
     }
 
-    // Narration: each shot's recording starts where the timeline says it does.
-    const voiced = shots.filter(shot => shot.audio);
+    // Narration: each stretch of it starts where the timeline says it does. A clip per shot is a stretch each; the user's
+    // recording is one track.
+    const voiced = shots.filter(shot => shot.audio), runs = voiceRuns(shots);
     if (voiced.length) {
-      const inputs = voiced.flatMap(shot => ['-i', join(root, 'projects', project, 'voice', shot.audio.file)]);
-      const delays = voiced.map((shot, i) => `[${i + 1}:a]adelay=${Math.max(0, Math.round((shot.audio.at - from / fps) * 1000))}:all=1[a${i}]`).join(';');
-      const mix = `${delays};${voiced.map((_, i) => `[a${i}]`).join('')}amix=inputs=${voiced.length}:normalize=0[voice]`;
+      const inputs = runs.flatMap(r => [...(r.offset != null ? ['-ss', r.offset.toFixed(3), '-t', r.duration.toFixed(3)] : []), '-i', join(root, 'projects', project, 'voice', r.file)]);
+      const delays = runs.map((r, i) => `[${i + 1}:a]${r.offset != null ? `afade=t=in:d=0.008,afade=t=out:st=${Math.max(0, r.duration - .008).toFixed(3)}:d=0.008,` : ''}adelay=${Math.max(0, Math.round((r.at - from / fps) * 1000))}:all=1[a${i}]`).join(';');
+      const mix = `${delays};${runs.map((_, i) => `[a${i}]`).join('')}amix=inputs=${runs.length}:normalize=0[voice]`;
       const voicedFile = join(outDir, `.voiced-${tag}.mp4`); scratch.push(voicedFile);
       run('ffmpeg', ['-v', 'error', '-y', '-i', picture, ...inputs, '-filter_complex', mix, '-map', '0:v', '-map', '[voice]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '160k', '-t', String(frames / fps), '-movflags', '+faststart', voicedFile], 'Adding the narration');
       picture = voicedFile;
